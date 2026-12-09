@@ -27,6 +27,10 @@ app.use(session({
   cookie: { httpOnly: true, maxAge: 7 * 24 * 60 * 60 * 1000, sameSite: 'lax' }
 }));
 app.use(express.static(path.join(__dirname, 'public')));
+// Fallback: aceita também os arquivos do site na raiz (caso o upload no
+// GitHub pelo celular tenha enviado index.html/app.js/style.css/cities.js
+// soltos na raiz, sem a pasta public/). A pasta public/ continua valendo.
+app.use(express.static(path.join(__dirname)));
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON');
@@ -305,5 +309,9 @@ function seed() {
 seed();
 
 app.get('/api/health', (req, res) => res.json({ ok: true, professionals: q('SELECT COUNT(*) c FROM professionals').get().c }));
-app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.get('*', (req, res) => {
+  const publicIndex = path.join(__dirname, 'public', 'index.html');
+  const rootIndex = path.join(__dirname, 'index.html');
+  res.sendFile(fs.existsSync(publicIndex) ? publicIndex : rootIndex);
+});
 app.listen(PORT, () => console.log(`AchaProfissional no ar em http://localhost:${PORT}`));
