@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: achaprofissional
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ALLOW_RESET_CODE_IN_RESPONSE
+        value: false
+      - key: SESSION_SECRET
+        generateValue: true
+    disk:
+      name: achaprofissional-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
