@@ -1,6 +1,7 @@
 // AchaProfissional — frontend (SPA, sem build). Cidades: window.CIDADES (5.571 municípios do IBGE).
 const app = document.getElementById('app');
 let ME = null, FAVS = new Set();
+let deferredInstall = null, pushOn = false;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const stars = (n, total) => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n)) + (total != null ? ` <span class="muted">${n.toFixed(1)} (${total} avaliações)</span>` : '');
 const initials = n => (n || '?').split(' ').map(x => x[0]).slice(0, 2).join('').toUpperCase();
@@ -9,7 +10,15 @@ async function api(path, opts = {}) {
   const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'Erro no servidor.'); return d;
 }
 async function refreshMe() { const d = await api('/api/auth/me'); ME = d.user; if (ME) { try { FAVS = new Set(await api('/api/favorites')); } catch { FAVS = new Set(); } } renderNav(); }
+function setBottomNav() {
+  const h = location.hash || '#/';
+  const map = { '#/': 'home', '#/buscar': 'buscar', '#/favoritos': 'favoritos', '#/painel': 'perfil', '#/login': 'perfil', '#/cadastro': 'perfil' };
+  let key = 'home';
+  for (const k in map) if (h === k || h.startsWith(k + '?') || h.startsWith(k + '/')) key = map[k];
+  document.querySelectorAll('#bottomNav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
+}
 function renderNav() {
+  setBottomNav();
   document.getElementById('navUser').innerHTML = ME
     ? `Olá, ${esc(ME.name.split(' ')[0])} · <a href="#/painel">Meu painel</a> · <a href="#" onclick="logout(event)">Sair</a>`
     : `<a href="#/login">Entrar</a> · <a href="#/cadastro">Cadastrar</a>`;
@@ -108,15 +117,15 @@ function authPage(mode) {
   <label>Nome completo</label>${isLogin ? '' : '<input id="name" required>'}
   <label>E-mail</label><input id="email" type="email" required>
   <label>Senha</label><input id="password" type="password" required minlength="6">
+  ${isLogin ? '<label style="display:flex;align-items:center;gap:8px;font-weight:400"><input type="checkbox" id="rememberMe" style="width:auto" checked> Manter conectado neste aparelho</label>' : ''}
   ${!isLogin ? '<label>Confirme a senha</label><input id="passwordConfirm" type="password" required minlength="6">' : ''}
   <br><br><button class="btn" style="width:100%">${isLogin ? 'Entrar' : 'Criar minha conta'}</button>
   <p class="muted">${isLogin ? 'Esqueceu a senha? <a href="#/recuperar">Recuperar senha</a> · ' : ''}Não tem conta? <a href="#/${isLogin ? 'cadastro' : 'login'}">${isLogin ? 'Cadastre-se' : 'Entrar'}</a></p>
-  ${isLogin ? '<div class="msg">Acesso do administrador (demonstração):<br><strong>admin@achaprofissional.com.br</strong> / <strong>admin123</strong></div>' : ''}
   <div id="msg"></div></form>`;
 }
 async function doAuth(e, mode) {
   e.preventDefault();
-  const body = { email: document.getElementById('email').value, password: document.getElementById('password').value };
+  const body = { email: document.getElementById('email').value, password: document.getElementById('password').value, rememberMe: !!document.getElementById('rememberMe')?.checked };
   if (mode !== 'login') { body.name = document.getElementById('name').value; body.passwordConfirm = document.getElementById('passwordConfirm').value; body.role = document.getElementById('role').value; }
   try { const d = await api('/api/auth/' + mode, { method: 'POST', body }); ME = d.user; renderNav(); location.hash = d.user.role === 'admin' ? '#/admin' : '#/painel'; render(); }
   catch (err) { document.getElementById('msg').innerHTML = `<div class="msg err">${esc(err.message)}</div>`; }
@@ -138,6 +147,13 @@ async function painel() {
   const quotes = await api('/api/quotes/mine');
   app.innerHTML = `<h1>Meu painel</h1><p>Olá, <strong>${esc(ME.name)}</strong> (${esc(ME.role === 'professional' ? 'Profissional' : ME.role === 'admin' ? 'Administrador' : 'Cliente')})</p>
   ${ME.role === 'admin' ? '<p><a class="btn" href="#/admin">Abrir painel do administrador</a></p>' : ''}
+  <div class="card"><h2>Notificações e conta</h2>
+  <p><button class="btn ghost" id="pushBtn" onclick="togglePush()">Ativar notificações</button> <span class="muted" id="pushState"></span></p>
+  <p class="muted">Receba aviso quando chegar um pedido de orçamento, uma avaliação nova ou uma resposta. Para funcionar de verdade, o site precisa das chaves de notificação configuradas (ver README).</p>
+  <p><button class="btn danger" onclick="deleteAccount()">Excluir minha conta</button></p>
+  <p class="muted">Excluir a conta apaga seu perfil, avaliações, favoritos e pedidos. Não dá para desfazer. Você vai precisar confirmar com a sua senha.</p>
+  <h3>Trocar minha senha</h3>
+  <form onsubmit="changePassword(event)"><label>Senha atual</label><input id="curPass" type="password" required minlength="6"><label>Nova senha</label><input id="newPass" type="password" required minlength="6"><label>Confirme a nova senha</label><input id="newPass2" type="password" required minlength="6"><br><button class="btn">Trocar senha</button><div id="passMsg"></div></form></div>
   ${ME.role === 'professional' ? (pro ? `
   <div class="card"><h2>Meu perfil profissional</h2><p>${esc(pro.profession)} · ${esc(pro.city)} · Plano: <strong>${esc(pro.plan)}</strong> ${pro.verified ? '· <span class="badge">✓ Verificado</span>' : '· <span class="badge gray">Não verificado</span>'} · Nota ${pro.avgRating.toFixed(1)} (${pro.totalReviews})</p>
   <p class="muted">Plano gratuito: até 3 fotos de trabalhos. Plano Destaque: até 10 fotos, topo da busca e mais pedidos de orçamento. <a href="#/planos">Ver planos</a></p>
@@ -190,7 +206,7 @@ function planos() {
 }
 async function upgrade() { if (!ME) { alert('Faça login como profissional.'); location.hash = '#/login'; return; } try { const d = await api('/api/plans/upgrade', { method: 'POST' }); alert(d.message); } catch (e) { alert(e.message); } }
 async function admin() {
-  if (!ME || ME.role !== 'admin') { app.innerHTML = `<h1>Painel do Administrador</h1><p>Faça login com a conta de administrador.</p><div class="msg">Demonstração: <strong>admin@achaprofissional.com.br</strong> / <strong>admin123</strong></div><a class="btn" href="#/login">Entrar</a>`; return; }
+  if (!ME || ME.role !== 'admin') { app.innerHTML = `<h1>Painel do Administrador</h1><p>Faça login com a conta de administrador.</p><a class="btn" href="#/login">Entrar</a>`; return; }
   const o = await api('/api/admin/overview');
   app.innerHTML = `<h1>Painel do Administrador</h1>
   <p>Usuários: <strong>${o.totalUsers}</strong> · Profissionais: <strong>${o.totalProfessionals}</strong> · Verificações pendentes: <strong>${o.pendingVerification}</strong> · Denúncias abertas: <strong>${o.openReports}</strong> · Avaliações: <strong>${o.totalReviews}</strong></p>
@@ -223,6 +239,7 @@ async function render() {
     if (h === '#/' || h === '') await home();
     else if (h.startsWith('#/buscar')) await buscar();
     else if (h.startsWith('#/profissional/')) await perfil(h.split('/')[2]);
+    else if (h === '#/favoritos') await favoritos();
     else if (h === '#/login') authPage('login');
     else if (h === '#/cadastro') authPage('cadastro');
     else if (h === '#/recuperar') recuperar();
@@ -232,9 +249,77 @@ async function render() {
     else if (h === '#/privacidade') legal('privacidade');
     else if (h === '#/termos') legal('termos');
     else await home();
-  } catch (e) { app.innerHTML = `<div class="msg err">${esc(e.message)}</div><p><a href="#/">Voltar à página inicial</a></p>`; }
+  } catch (e) { app.innerHTML = !navigator.onLine ? `<div class="card"><h1>Você está sem internet</h1><p>Não foi possível carregar esta página agora. Verifique a conexão e toque em tentar de novo.</p><button class="btn" onclick="render()">Tentar de novo</button></div>` : `<div class="msg err">${esc(e.message)}</div><p><a href="#/">Voltar à página inicial</a></p>`; }
   window.scrollTo(0, 0);
 }
+// ---------- Favoritos ----------
+async function favoritos() {
+  if (!ME) { app.innerHTML = `<h1>Favoritos</h1><p>Faça login para ver seus profissionais favoritados.</p><a class="btn" href="#/login">Entrar</a>`; return; }
+  const all = await api('/api/professionals');
+  const favs = all.filter(p => FAVS.has(p.id));
+  app.innerHTML = `<h1>Meus favoritos</h1>${favs.length ? '<div class="grid">' + favs.map(card).join('') + '</div>' : '<p class="muted">Você ainda não favoritou ninguém. Toque no coração ♡ no perfil de um profissional.</p><a class="btn" href="#/buscar">Buscar profissionais</a>'}`;
+}
+
+// ---------- PWA: instalar o aplicativo ----------
+function isIOS() { return /iphone|ipad|ipod/i.test(navigator.userAgent); }
+function showInstallBar() {
+  const bar = document.getElementById('installBar');
+  if (!bar || localStorage.getItem('ap-install-dismissed')) return;
+  bar.style.display = 'block';
+  bar.innerHTML = `<div class="card"><strong>📲 Instalar o aplicativo</strong><span class="muted">Use o AchaProfissional como app, sem ocupar quase nada.</span><button class="btn small gold" onclick="installApp()">Instalar</button><button class="btn ghost small" onclick="dismissInstall()">Agora não</button></div>`;
+}
+function dismissInstall() { localStorage.setItem('ap-install-dismissed', '1'); document.getElementById('installBar').style.display = 'none'; }
+function installApp() {
+  if (deferredInstall) { deferredInstall.prompt(); deferredInstall.userChoice.then(() => { deferredInstall = null; document.getElementById('installBar').style.display = 'none'; }); return; }
+  openInstallHelp();
+}
+function openInstallHelp() {
+  const m = document.getElementById('installModal');
+  m.style.display = 'flex';
+  m.innerHTML = `<div class="sheet"><h1>Como instalar o aplicativo</h1>
+  <h2>Android (Chrome)</h2><ol><li>Abra o site no <strong>Chrome</strong>.</li><li>Toque nos <strong>três pontinhos ⋮</strong> no canto superior direito.</li><li>Toque em <strong>“Instalar aplicativo”</strong> ou <strong>“Adicionar à tela inicial”</strong>.</li><li>Confirme em <strong>Instalar</strong>. Pronto: o ícone aparece na tela inicial.</li></ol>
+  <h2>iPhone (Safari)</h2><ol><li>Abra o site no <strong>Safari</strong> (no iPhone não funciona pelo Chrome).</li><li>Toque no botão <strong>Compartilhar</strong> (o quadrado com a seta para cima, embaixo da tela).</li><li>Role e toque em <strong>“Adicionar à Tela de Início”</strong>.</li><li>Toque em <strong>Adicionar</strong>. Pronto: o ícone aparece na tela inicial.</li></ol>
+  <p class="muted">No iPhone não aparece botão automático de instalar — é sempre por esse caminho do Safari. Depois de instalado, o app abre em tela cheia, como um aplicativo normal.</p>
+  <button class="btn" style="width:100%" onclick="document.getElementById('installModal').style.display='none'">Entendi</button></div>`;
+}
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; showInstallBar(); });
+window.addEventListener('appinstalled', () => { deferredInstall = null; document.getElementById('installBar').style.display = 'none'; });
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  if (isIOS() && !window.matchMedia('(display-mode: standalone)').matches) setTimeout(showInstallBar, 1500);
+}
+
+// ---------- Notificações push (Web Push) ----------
+function urlBase64ToUint8Array(s) { const p = '='.repeat((4 - s.length % 4) % 4); const b = (s + p).replace(/-/g, '+').replace(/_/g, '/'); return Uint8Array.from(atob(b), c => c.charCodeAt(0)); }
+async function togglePush() {
+  const btn = document.getElementById('pushBtn'), st = document.getElementById('pushState');
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { alert('Este navegador não suporta notificações push. Tente no Chrome do Android.'); return; }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { alert('Você precisa permitir as notificações para receber avisos.'); return; }
+    const k = await api('/api/push/public-key');
+    if (!k.publicKey) { alert('As notificações ainda não foram configuradas no servidor (faltam as chaves VAPID — ver README).'); return; }
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(k.publicKey) });
+    await api('/api/push/subscribe', { method: 'POST', body: sub.toJSON() });
+    pushOn = true; if (btn) btn.textContent = 'Notificações ativadas ✓'; if (st) st.textContent = 'Você vai receber avisos de orçamentos, avaliações e respostas.';
+  } catch (e) { alert('Não foi possível ativar as notificações: ' + e.message); }
+}
+
+// ---------- Trocar senha ----------
+async function changePassword(e) { e.preventDefault(); try { await api('/api/auth/change-password', { method: 'POST', body: { currentPassword: document.getElementById('curPass').value, password: document.getElementById('newPass').value, passwordConfirm: document.getElementById('newPass2').value } }); document.getElementById('passMsg').innerHTML = '<div class="msg ok">Senha trocada com sucesso! Guarde a nova senha, só você sabe ela.</div>'; e.target.reset(); } catch (err) { document.getElementById('passMsg').innerHTML = `<div class="msg err">${esc(err.message)}</div>`; } }
+// ---------- Excluir minha conta ----------
+async function deleteAccount() {
+  if (!confirm('Tem certeza? Isso apaga sua conta, seu perfil, suas avaliações, favoritos e pedidos. Não dá para desfazer.')) return;
+  const password = prompt('Para confirmar, digite a sua senha:');
+  if (!password) return;
+  try {
+    await api('/api/account', { method: 'DELETE', body: { password } });
+    ME = null; alert('Sua conta foi excluída. Obrigado por usar o AchaProfissional.');
+    location.hash = '#/'; render();
+  } catch (e) { alert(e.message); }
+}
+
 cityDatalist();
 window.addEventListener('hashchange', render);
 render();

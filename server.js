@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS favorites (id INTEGER PRIMARY KEY AUTOINCREMENT, clie
 CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY AUTOINCREMENT, professional_id INTEGER NOT NULL REFERENCES professionals(id) ON DELETE CASCADE, client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, client_name TEXT NOT NULL, city TEXT, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'aberto', response TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, target_type TEXT NOT NULL, target_id INTEGER NOT NULL, reporter_id INTEGER, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'aberto', created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reset_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, code TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(user_id, endpoint));
 `);
 
 // ---------- helpers ----------
@@ -60,6 +61,27 @@ const requireAuth = (req, res, next) => req.session.user ? next() : res.status(4
 const requireAdmin = (req, res, next) => (req.session.user && req.session.user.role === 'admin') ? next() : res.status(403).json({ error: 'Acesso restrito ao administrador.' });
 const storage = multer.diskStorage({ destination: UPLOAD_DIR, filename: (req, f, cb) => cb(null, Date.now() + '-' + Math.random().toString(36).slice(2, 8) + path.extname(f.originalname || '.jpg')) });
 const upload = multer({ storage, limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (req, f, cb) => /image|pdf/.test(f.mimetype) ? cb(null, true) : cb(new Error('Envie uma imagem ou PDF.')) });
+// ---------- notificações push (Web Push / VAPID) ----------
+// Sem as chaves VAPID o envio fica desativado e só é registrado em log —
+// ver README (npx web-push generate-vapid-keys). Nunca invente chaves aqui.
+let webpush = null, pushReady = false;
+try {
+  webpush = require('web-push');
+  const pub = process.env.VAPID_PUBLIC_KEY, priv = process.env.VAPID_PRIVATE_KEY;
+  if (pub && priv) {
+    webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@achaprofissional.com.br', pub, priv);
+    pushReady = true;
+  }
+} catch (e) { console.log('[push] web-push não instalado ou sem chaves VAPID — notificações desativadas.'); }
+function sendPushToUser(userId, payload) {
+  const subs = q('SELECT * FROM push_subscriptions WHERE user_id=?').all(userId);
+  if (!subs.length) return;
+  if (!pushReady) { console.log(`[push] (sem VAPID) notificaria o usuário ${userId}:`, payload.title, '-', payload.body); return; }
+  subs.forEach((sub) => {
+    webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, JSON.stringify(payload))
+      .catch((err) => { if (err.statusCode === 410 || err.statusCode === 404) q('DELETE FROM push_subscriptions WHERE id=?').run(sub.id); });
+  });
+}
 const PROFESSIONS = ['Eletricista','Pintor','Pedreiro','Soldador','Encanador','Marceneiro','Diarista','Técnico de ar-condicionado','Gesseiro','Encanador','Jardineiro','Montador de móveis','Serralheiro','Vidraceiro','Chaveiro','Dedetizador','Pedreiro','Pintor'];
 
 // ---------- auth ----------
@@ -82,9 +104,20 @@ app.post('/api/auth/login', (req, res) => {
   const u = q('SELECT * FROM users WHERE email=?').get((email || '').trim().toLowerCase());
   if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
   req.session.user = { id: u.id, name: u.name, email: u.email, role: u.role };
+  // "Manter conectado": 30 dias. Sem marcar: 7 dias (padrão do app).
+  if (req.body?.rememberMe) req.session.cookie.maxAge = 30 * 24 * 60 * 60 * 1000;
   res.json({ ok: true, user: req.session.user });
 });
 app.post('/api/auth/logout', (req, res) => req.session.destroy(() => res.json({ ok: true })));
+app.post('/api/auth/change-password', (req, res) => {
+  const u = req.session.user; if (!u) return res.status(401).json({ error: 'Faça login.' });
+  const { currentPassword, password, passwordConfirm } = req.body || {};
+  if (!password || password.length < 6 || password !== passwordConfirm) return res.status(400).json({ error: 'A nova senha precisa ter ao menos 6 caracteres e a confirmação precisa ser igual.' });
+  const dbUser = q('SELECT * FROM users WHERE id=?').get(u.id);
+  if (!dbUser || !bcrypt.compareSync(currentPassword || '', dbUser.password_hash)) return res.status(401).json({ error: 'A senha atual está incorreta.' });
+  q('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(password, 10), u.id);
+  res.json({ ok: true, message: 'Senha alterada com sucesso.' });
+});
 app.get('/api/auth/me', (req, res) => {
   const u = req.session.user; if (!u) return res.json({ user: null });
   const p = q('SELECT id FROM professionals WHERE user_id=?').get(u.id);
@@ -110,6 +143,46 @@ app.post('/api/auth/reset', (req, res) => {
   q('UPDATE users SET password_hash=? WHERE email=?').run(bcrypt.hashSync(password, 10), row.email);
   res.json({ ok: true });
 });
+
+// ---------- push: chave pública, inscrição e teste ----------
+app.get('/api/push/public-key', (req, res) => res.json({ publicKey: process.env.VAPID_PUBLIC_KEY || null, configured: pushReady }));
+app.post('/api/push/subscribe', requireAuth, (req, res) => {
+  const sub = req.body || {};
+  if (!sub.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) return res.status(400).json({ error: 'Inscrição de notificação inválida.' });
+  q('INSERT OR REPLACE INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?,?,?,?)').run(req.session.user.id, sub.endpoint, sub.keys.p256dh, sub.keys.auth);
+  res.json({ ok: true });
+});
+app.delete('/api/push/subscribe', requireAuth, (req, res) => {
+  if (req.body?.endpoint) q('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?').run(req.session.user.id, req.body.endpoint);
+  else q('DELETE FROM push_subscriptions WHERE user_id=?').run(req.session.user.id);
+  res.json({ ok: true });
+});
+
+// ---------- excluir minha conta (LGPD / lojas) ----------
+app.delete('/api/account', requireAuth, (req, res) => {
+  const u = q('SELECT * FROM users WHERE id=?').get(req.session.user.id);
+  const { password } = req.body || {};
+  if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return res.status(401).json({ error: 'Senha incorreta. A conta não foi excluída.' });
+  deleteUserById(u.id);
+  req.session.destroy(() => res.json({ ok: true }));
+});
+function deleteUserById(userId) {
+  const pro = q('SELECT id FROM professionals WHERE user_id=?').get(userId);
+  if (pro) {
+    q('DELETE FROM quotes WHERE professional_id=?').run(pro.id);
+    q('DELETE FROM work_photos WHERE professional_id=?').run(pro.id);
+    q('DELETE FROM reviews WHERE professional_id=?').run(pro.id);
+  }
+  q('DELETE FROM quotes WHERE client_id=?').run(userId);
+  q('DELETE FROM contacts WHERE client_id=?').run(userId);
+  q('DELETE FROM favorites WHERE client_id=?').run(userId);
+  q('DELETE FROM reviews WHERE client_id=?').run(userId);
+  q('DELETE FROM reports WHERE reporter_id=?').run(userId);
+  q('DELETE FROM reset_codes WHERE email=(SELECT email FROM users WHERE id=?)').run(userId);
+  q('DELETE FROM push_subscriptions WHERE user_id=?').run(userId);
+  q('DELETE FROM professionals WHERE user_id=?').run(userId);
+  q('DELETE FROM users WHERE id=?').run(userId);
+}
 
 // ---------- professionals / search ----------
 app.get('/api/professionals', (req, res) => {
@@ -180,6 +253,8 @@ app.post('/api/professionals/:id/reviews', requireAuth, (req, res) => {
     || q('SELECT id FROM quotes WHERE client_id=? AND professional_id=?').get(req.session.user.id, pid);
   if (!contacted) return res.status(403).json({ error: 'Só pode avaliar quem entrou em contato com o profissional pelo site (WhatsApp pelo site ou pedido de orçamento).' });
   q('INSERT INTO reviews (professional_id, client_id, client_name, rating, comment) VALUES (?,?,?,?,?)').run(pid, req.session.user.id, req.session.user.name, Number(rating), comment.trim());
+  const proOwner = q('SELECT user_id FROM professionals WHERE id=?').get(pid);
+  if (proOwner) sendPushToUser(proOwner.user_id, { title: 'Nova avaliação', body: `${req.session.user.name} avaliou você com ${Number(rating)} estrela(s).`, url: '/#/profissional/' + pid });
   res.json({ ok: true });
 });
 app.post('/api/reviews/:id/reply', requireAuth, (req, res) => {
@@ -187,6 +262,7 @@ app.post('/api/reviews/:id/reply', requireAuth, (req, res) => {
   const p = q('SELECT * FROM professionals WHERE id=?').get(r.professional_id);
   if (!p || p.user_id !== req.session.user.id) return res.status(403).json({ error: 'Somente o profissional avaliado pode responder.' });
   q('UPDATE reviews SET reply=? WHERE id=?').run((req.body?.reply || '').trim(), r.id);
+  sendPushToUser(r.client_id, { title: 'O profissional respondeu sua avaliação', body: (req.body?.reply || '').trim().slice(0, 100), url: '/#/profissional/' + r.professional_id });
   res.json({ ok: true });
 });
 
@@ -202,6 +278,7 @@ app.post('/api/quotes', requireAuth, (req, res) => {
   const p = getProfessional(professionalId); if (!p) return res.status(404).json({ error: 'Profissional não encontrado.' });
   q('INSERT INTO quotes (professional_id, client_id, client_name, city, description) VALUES (?,?,?,?,?)').run(p.id, req.session.user.id, req.session.user.name, city || p.city, description.trim());
   q('INSERT INTO contacts (client_id, professional_id, kind) VALUES (?,?,?)').run(req.session.user.id, p.id, 'quote');
+  sendPushToUser(p.user_id, { title: 'Novo pedido de orçamento', body: `${req.session.user.name} pediu um orçamento: ${(description || '').trim().slice(0, 80)}`, url: '/#/painel' });
   res.json({ ok: true });
 });
 app.get('/api/quotes/mine', requireAuth, (req, res) => {
@@ -215,6 +292,7 @@ app.post('/api/quotes/:id/reply', requireAuth, (req, res) => {
   const p = q('SELECT * FROM professionals WHERE id=?').get(row.professional_id);
   if (!p || p.user_id !== req.session.user.id) return res.status(403).json({ error: 'Somente o profissional pode responder.' });
   q('UPDATE quotes SET response=?, status=? WHERE id=?').run((req.body?.response || '').trim(), 'respondido', row.id);
+  sendPushToUser(row.client_id, { title: 'Resposta ao seu pedido de orçamento', body: (req.body?.response || '').trim().slice(0, 100), url: '/#/painel' });
   res.json({ ok: true });
 });
 
@@ -259,6 +337,13 @@ app.post('/api/admin/verify/:id', requireAdmin, (req, res) => {
 });
 app.post('/api/admin/reports/:id/resolve', requireAdmin, (req, res) => { q("UPDATE reports SET status='resolvido' WHERE id=?").run(req.params.id); res.json({ ok: true }); });
 app.delete('/api/admin/reviews/:id', requireAdmin, (req, res) => { q('DELETE FROM reviews WHERE id=?').run(req.params.id); res.json({ ok: true }); });
+app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+  const target = Number(req.params.id);
+  if (target === req.session.user.id) return res.status(400).json({ error: 'O administrador não pode excluir a própria conta por aqui.' });
+  if (!q('SELECT id FROM users WHERE id=?').get(target)) return res.status(404).json({ error: 'Usuário não encontrado.' });
+  deleteUserById(target);
+  res.json({ ok: true });
+});
 app.delete('/api/admin/professionals/:id', requireAdmin, (req, res) => {
   const p = q('SELECT user_id FROM professionals WHERE id=?').get(req.params.id);
   if (p) { q('DELETE FROM professionals WHERE id=?').run(req.params.id); q('DELETE FROM users WHERE id=? AND role=?').run(p.user_id, 'professional'); }
